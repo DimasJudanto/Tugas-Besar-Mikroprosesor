@@ -1,0 +1,267 @@
+#include "stm32f4xx.h"
+#include <stdint.h>
+#include <stdbool.h>
+
+/* ================= CONFIG ================= */
+#define SEG_MASK 0xFF
+
+#define DIGIT1   (1U<<0)
+#define DIGIT2   (1U<<1)
+
+#define LED1     (1U<<5)
+#define LED2     (1U<<6)
+#define LED3     (1U<<7)
+
+#define BUZZER   (1U<<8)
+
+#define BTN_LEVEL (1U<<9)   
+#define BTN_TAP   (1U<<13)    
+
+#define DEBOUNCE_MS 50
+
+/* ================= GAME DATA ================= */
+const uint16_t target_tap[4] = {0,15,30,45};
+const uint32_t level_time[4] = {0,5000,10000,15000};
+
+/* ================= GLOBAL ================= */
+volatile uint32_t ms_tick;
+volatile uint32_t time_left;
+
+volatile uint8_t display_val;
+volatile uint8_t mux_digit;
+volatile uint8_t level = 1;
+volatile uint16_t tap;
+
+volatile bool game_on;
+volatile bool game_end;
+
+/* ================= BUTTON FSM ================= */
+typedef enum {
+    BTN_RELEASED,
+    BTN_DEBOUNCE,
+    BTN_PRESSED
+} btn_state_t;
+
+btn_state_t level_state = BTN_RELEASED;
+btn_state_t tap_state   = BTN_RELEASED;
+
+uint32_t level_db_time = 0;
+uint32_t tap_db_time   = 0;
+
+/* ================= 7 SEG CA ================= */
+const uint8_t seg_num[10] = {
+  0x3F,0x06,0x5B,0x4F,0x66,
+  0x6D,0x7D,0x07,0x7F,0x6F
+};
+
+/* ================= UART ================= */
+void uart_init(void){
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;
+    RCC->APB2ENR |= RCC_APB2ENR_USART1EN;
+
+    GPIOA->MODER |= (2<<(9*2));     // PA9 AF
+    GPIOA->AFR[1] |= (7<<(1*4));    // AF7 USART1
+
+    USART1->BRR = SystemCoreClock / 115200;
+    USART1->CR1 = USART_CR1_TE | USART_CR1_UE;
+}
+
+void uart_print(char *s){
+    while(*s){
+        while(!(USART1->SR & USART_SR_TXE));
+        USART1->DR = *s++;
+    }
+}
+
+/* ================= SYSTICK ================= */
+void SysTick_Handler(void){
+    ms_tick++;
+
+    if(game_on && time_left){
+        time_left--;
+        if(time_left == 0){
+            game_on = false;
+            game_end = true;
+        }
+    }
+}
+
+/* ================= TIM2 (7 SEG MULTIPLEX) ================= */
+void TIM2_IRQHandler(void){
+    if(TIM2->SR & TIM_SR_UIF){
+        TIM2->SR &= ~TIM_SR_UIF;
+
+        mux_digit ^= 1;
+
+        uint8_t puluhan = display_val / 10;
+        uint8_t satuan  = display_val % 10;
+
+        GPIOA->ODR |= SEG_MASK;
+
+        if(mux_digit){
+            GPIOA->ODR &= ~seg_num[satuan];
+            GPIOB->ODR &= ~DIGIT2;
+            GPIOB->ODR |=  DIGIT1;
+        }else{
+            GPIOA->ODR &= ~seg_num[puluhan];
+            GPIOB->ODR &= ~DIGIT1;
+            GPIOB->ODR |=  DIGIT2;
+        }
+    }
+}
+
+void tim2_init(void){
+    RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
+    TIM2->PSC = (SystemCoreClock / 1000000) - 1; // 1 MHz
+    TIM2->ARR = 1000 - 1;                        // 1 ms
+    TIM2->DIER |= TIM_DIER_UIE;
+    TIM2->CR1 |= TIM_CR1_CEN;
+    NVIC_EnableIRQ(TIM2_IRQn);
+}
+
+/* ================= GPIO ================= */
+void gpio_init(void){
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN |
+                    RCC_AHB1ENR_GPIOBEN |
+                    RCC_AHB1ENR_GPIOCEN;
+
+    GPIOA->MODER = 0x5555;   // PA0–PA7 output segment
+
+    GPIOB->MODER |= (1<<(0*2))|(1<<(1*2))|
+                    (1<<(5*2))|(1<<(6*2))|
+                    (1<<(7*2))|(1<<(8*2));
+
+    GPIOB->PUPDR |= (1<<(9*2));     // PB9 pull-up
+    GPIOC->PUPDR |= (1<<(13*2));    // PC13 pull-up
+
+    GPIOA->ODR |= SEG_MASK;
+    GPIOB->ODR |= DIGIT1|DIGIT2;
+}
+
+/* ================= LED ================= */
+void update_led(void){
+    GPIOB->ODR &= ~(LED1|LED2|LED3);
+    if(level>=1) GPIOB->ODR |= LED1;
+    if(level>=2) GPIOB->ODR |= LED2;
+    if(level>=3) GPIOB->ODR |= LED3;
+}
+
+/* ================= BUZZER ================= */
+void beep(uint8_t n){
+    for(uint8_t i=0;i<n;i++){
+        GPIOB->ODR |= BUZZER;
+        uint32_t t = ms_tick;
+        while(ms_tick - t < 100);
+        GPIOB->ODR &= ~BUZZER;
+        t = ms_tick;
+        while(ms_tick - t < 100);
+    }
+}
+
+/* ================= GAME ================= */
+void start_game(void){
+    tap = 0;
+    display_val = 0;
+    time_left = level_time[level];
+    game_on = true;
+    game_end = false;
+    uart_print("GAME START\r\n");
+}
+
+void end_game(void){
+    if(tap >= target_tap[level]){
+        uart_print("WIN\r\n");
+        beep(2);
+    }else{
+        uart_print("LOSE\r\n");
+        beep(10);
+    }
+}
+
+/* ================= MAIN ================= */
+int main(void){
+    SystemInit();
+    gpio_init();
+    uart_init();
+    SysTick_Config(SystemCoreClock/1000);
+    tim2_init();
+
+    uart_print("READY\r\n");
+    update_led();
+
+    while(1){
+        /* ===== LEVEL BUTTON FSM ===== */
+        uint8_t lvl = (GPIOB->IDR & BTN_LEVEL) ? 1 : 0;
+
+        switch(level_state){
+        case BTN_RELEASED:
+            if(!lvl){
+                level_state = BTN_DEBOUNCE;
+                level_db_time = ms_tick;
+            }
+            break;
+
+        case BTN_DEBOUNCE:
+            if(ms_tick - level_db_time >= DEBOUNCE_MS){
+                if(!lvl && !game_on){
+                    level = (level % 3) + 1;
+                    update_led();
+                    level_state = BTN_PRESSED;
+                }else{
+                    level_state = BTN_RELEASED;
+                }
+            }
+            break;
+
+        case BTN_PRESSED:
+            if(lvl){
+                level_state = BTN_RELEASED;
+            }
+            break;
+        }
+
+        /* ===== TAP BUTTON FSM ===== */
+        uint8_t tap_btn = (GPIOC->IDR & BTN_TAP) ? 1 : 0;
+
+        switch(tap_state){
+        case BTN_RELEASED:
+            if(!tap_btn){
+                tap_state = BTN_DEBOUNCE;
+                tap_db_time = ms_tick;
+            }
+            break;
+
+        case BTN_DEBOUNCE:
+            if(ms_tick - tap_db_time >= DEBOUNCE_MS){
+                if(!tap_btn){
+                    if(!game_on){
+                        start_game();
+                    }else{
+                        tap++;
+                        if(tap > 99) tap = 99;
+                        display_val = tap;
+                        if(tap >= target_tap[level]){
+                            game_on = false;
+                            game_end = true;
+                        }
+                    }
+                    tap_state = BTN_PRESSED;
+                }else{
+                    tap_state = BTN_RELEASED;
+                }
+            }
+            break;
+
+        case BTN_PRESSED:
+            if(tap_btn){
+                tap_state = BTN_RELEASED;
+            }
+            break;
+        }
+
+        if(game_end){
+            end_game();
+            game_end = false;
+        }
+    }
+}
